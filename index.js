@@ -3,7 +3,7 @@ import { fileURLToPath } from 'node:url';
 import { mergeConfig } from './lib/config.js';
 import { collectRuntimeObservation } from './lib/runtime.js';
 import { collectTextObservation } from './lib/text.js';
-import { parsePiggybackSelfReport, runAsyncSelfReport } from './lib/self-report.js';
+import { buildSelfReportBrief, parsePiggybackSelfReport, runAsyncSelfReport } from './lib/self-report.js';
 import { fuseObservations } from './lib/engine.js';
 import { EmotionStorage } from './lib/storage.js';
 import { buildPromptInjection } from './lib/prompt.js';
@@ -14,9 +14,50 @@ export const inject = ['systemPrompt', 'webServer', 'llm'];
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
+// ---- HTTP 同源安全校验（与 dsh-private-kb 相同的做法，作为宿主鉴权之外的第二道防线） ----
+const LOCAL_HOSTNAMES = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
+
+export function parseLocalHost(rawHost) {
+  if (typeof rawHost !== 'string') return null;
+  const trimmed = rawHost.trim();
+  if (!trimmed || /[@/\\?\s]/.test(trimmed)) return null;
+  try {
+    const u = new URL('http://' + trimmed);
+    if (!LOCAL_HOSTNAMES.has(u.hostname.toLowerCase())) return null;
+    return u;
+  } catch { return null; }
+}
+
+export function isSameOrigin(rawOrigin, hostUrl) {
+  if (rawOrigin === undefined || rawOrigin === null || rawOrigin === '') return true;
+  if (typeof rawOrigin !== 'string') return false;
+  const trimmed = rawOrigin.trim();
+  if (!trimmed || trimmed === 'null') return false;
+  try {
+    const o = new URL(trimmed);
+    if (o.protocol !== 'http:' && o.protocol !== 'https:') return false;
+    if (o.hostname.toLowerCase() !== hostUrl.hostname.toLowerCase()) return false;
+    const gotPort = o.port || (o.protocol === 'https:' ? '443' : '80');
+    const expectedPort = hostUrl.port || (o.protocol === 'https:' ? '443' : '80');
+    return gotPort === expectedPort;
+  } catch { return false; }
+}
+
+const ROUTE_METHODS = {
+  '/state': ['GET'],
+  '/history': ['GET'],
+  '/config': ['POST'],
+  '/probe': ['GET'],
+  '/self-report': ['POST'],
+  '/export': ['GET'],
+  '/clear': ['POST'],
+};
+
 export function apply(ctx, initConfig = {}) {
-  const storage = new EmotionStorage(__dirname);
-  let config = storage.loadConfig(initConfig);
+  const dataDirOverride = typeof initConfig?.dataDir === 'string' && initConfig.dataDir.trim() ? initConfig.dataDir : undefined;
+  const { dataDir: _ignoredDataDir, ...configInput } = initConfig || {};
+  const storage = dataDirOverride ? new EmotionStorage(__dirname, dataDirOverride) : new EmotionStorage(__dirname);
+  let config = storage.loadConfig(configInput);
   let currentState = storage.loadState();
   let cursors = storage.loadCursors();
   let generation = 0;
@@ -109,7 +150,7 @@ export function apply(ctx, initConfig = {}) {
       asyncSelfReportRunning = true;
       const started = generation;
       lastAsyncSelfReportAt = Date.now();
-      const brief = `当前融合标签:${currentState.label}; 变动维度:${timelineEvent.primary_dimension}(${timelineEvent.max_delta}); 证据:${timelineEvent.evidence.join(' | ')}`;
+      const brief = buildSelfReportBrief(currentState, timelineEvent, config);
       runAsyncSelfReport(ctx, config, brief, sessionId)
         .then((res) => {
           if (started !== generation) return;
@@ -148,10 +189,28 @@ export function apply(ctx, initConfig = {}) {
   ctx.webServer.register({
     kind: 'prefix',
     path: '/api/emotion',
+    // DSH WebServer 的 route auth 默认就是 'required'（宿主 Connection 先做来源检查 + 凭据认证）；显式写出意图
+    auth: 'required',
     handler: async (req, res) => {
+      // 插件层第二道防线：只放行本机 Host 的同源请求
+      const hostUrl = parseLocalHost(req.headers?.host);
+      if (!hostUrl) return json(res, 403, { ok: false, error: '禁止非本地 Host 访问' });
+      if (!isSameOrigin(req.headers?.origin, hostUrl)) return json(res, 403, { ok: false, error: '禁止跨源请求' });
+
       const [rawPath, queryStr = ''] = (req.url ?? '').split('?');
       const route = rawPath.slice('/api/emotion'.length) || '/';
       const params = new URLSearchParams(queryStr);
+
+      const allowedMethods = ROUTE_METHODS[route];
+      if (!allowedMethods) return json(res, 404, { ok: false, error: 'not found: ' + route });
+      if (!allowedMethods.includes(req.method)) {
+        res.setHeader?.('allow', allowedMethods.join(', '));
+        return json(res, 405, { ok: false, error: '不支持的请求方法: ' + req.method });
+      }
+      if (req.method === 'POST') {
+        const ct = String(req.headers?.['content-type'] ?? '').split(';')[0].trim().toLowerCase();
+        if (ct !== 'application/json') return json(res, 415, { ok: false, error: 'Content-Type 必须为 application/json' });
+      }
 
       try {
         syncPending();
@@ -183,7 +242,7 @@ export function apply(ctx, initConfig = {}) {
           const started = generation;
           asyncSelfReportRunning = true;
           try {
-            const brief = `当前融合状态:${currentState.label}; 维度:${JSON.stringify(currentState.dimensions)}; 近期证据:${(currentState.last_evidence || []).join(' | ')}`;
+            const brief = buildSelfReportBrief(currentState, null, config);
             const resReport = await runAsyncSelfReport(ctx, config, brief, 'manual');
             if (started !== generation) return json(res, 409, { ok: false, error: '已清空，忽略旧自评' });
             syncPending();
@@ -289,7 +348,7 @@ function extractUserPoints(text, config = {}) {
 
   return sentences
     .slice(0, 3)
-    .map((s) => sanitizeText(s.slice(0, 60), config.redactEvidence !== false, 60))
+    .map((s) => sanitizeText(s.slice(0, 60), config.redactEvidence !== false, 60, config.redactPatterns))
     .filter(Boolean);
 }
 
@@ -308,7 +367,7 @@ function extractNextDo(assistantText, config = {}) {
   const isQuestion = (s) => /[？?]\s*$/.test(s);
   const matched = sentences.filter((s) => !isQuestion(s) && NEXT_DO_KEYWORDS.some((kw) => s.includes(kw)));
   const picked = matched.length > 0 ? matched.slice(0, 2) : sentences.slice(-1).filter((s) => !isQuestion(s));
-  return picked.map((s) => sanitizeText(s, config.redactEvidence !== false, 80)).filter(Boolean);
+  return picked.map((s) => sanitizeText(s, config.redactEvidence !== false, 80, config.redactPatterns)).filter(Boolean);
 }
 
 function extractIntent(newEvents, prevIntent, config = {}) {
@@ -333,7 +392,8 @@ function extractIntent(newEvents, prevIntent, config = {}) {
         lastUser = sanitizeText(
           t,
           config.redactEvidence !== false,
-          100
+          100,
+          config.redactPatterns
         );
       }
     }
