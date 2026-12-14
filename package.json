@@ -1,6 +1,6 @@
 {
   "name": "dsh-emotion",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "DSH Emotion Engine — 低 Token 情绪表达量化、运行时遥测、长期档案与可选情绪注入插件",
   "license": "MIT",
   "keywords": [

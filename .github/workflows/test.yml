@@ -13,3 +13,8 @@ jobs:
         with:
           node-version: '24'
       - run: node test-smoke.mjs
+      - run: node test-config.mjs
+      - run: node test-sanitize.mjs
+      - run: node test-security.mjs
+      - run: node test-storage.mjs
+      - run: node test-selfreport.mjs

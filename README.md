@@ -40,7 +40,8 @@
 | `enableAsyncSelfReport` | `false` | 突变时异步 LLM 自评（5 分钟冷却） |
 | `llmProvider` / `llmModel` | 空 | 留空时自动解析（默认模型选择 → 第一个可用 provider/model） |
 | `smoothing` | 见代码 | `halfLifeMinutes: 180`、`deadZone: 3`、`maxStep: 18`、`eventDeltaThreshold: 12` |
-| `redactEvidence` | `true` | 证据 / intent 文本脱敏（邮箱、手机号、`sk-` 等） |
+| `redactEvidence` | `true` | 证据 / intent 文本脱敏（邮箱、手机号、`sk-`、GitHub / AWS / Google / Slack token、JWT、Bearer 等） |
+| `redactPatterns` | `[]` | 自定义脱敏正则（字符串数组，最多 50 条、每条 ≤200 字） |
 
 ## Token 成本
 
